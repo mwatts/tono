@@ -1,0 +1,662 @@
+//! Gating tests. They call the shipped keymap, theme, activity, clipboard, and connection code.
+
+use base64::Engine;
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tono_omarchy::activity::{self, Activity};
+use tono_omarchy::clipboard::{ClipboardGate, CopyOutcome, MAX_COPY_BYTES};
+use tono_omarchy::drive;
+use tono_omarchy::keymap::{self, Keymap, Route};
+use tono_omarchy::kitty::{ImageOutcome, KittyImages};
+use tono_omarchy::mouse::{self, MouseButton, MouseModes};
+use tono_omarchy::stream::{self, Piece};
+use tono_omarchy::terminal::Terminal;
+use tono_omarchy::theme::{self, ThemeWatch};
+use tono_omarchy::workspace::{self, CloseDecision, PaletteKind, Workspace};
+use tono_omarchy::{route, KeyPress as Press};
+
+#[test]
+fn default_bindings_equal_the_using_tono_shortcut_table() {
+    let docs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/using-tono.md"
+    ))
+    .expect("docs/using-tono.md");
+    let from_docs = chords_from_shortcut_table(&docs);
+    let from_keymap: BTreeSet<String> = Keymap::defaults().chords().into_iter().collect();
+    let missing: Vec<_> = from_docs.difference(&from_keymap).cloned().collect();
+    let extra: Vec<_> = from_keymap.difference(&from_docs).cloned().collect();
+    assert!(
+        from_docs.len() > 40,
+        "the shortcut table parser found too few chords"
+    );
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "shortcut table and Keymap::defaults() differ\nmissing from the keymap: {missing:?}\nextra in the keymap: {extra:?}"
+    );
+}
+
+#[test]
+fn bound_key_is_consumed_and_unbound_key_is_encoded() {
+    let keymap = Keymap::defaults();
+    let bound = Press::new("c", "", true, false, true);
+    match route(&keymap, &bound) {
+        Route::Consumed { action, .. } => assert_eq!(action, "copy"),
+        other => panic!("ctrl+shift+c reached the terminal: {other:?}"),
+    }
+    let unbound = Press::new("c", "c", true, false, false);
+    match route(&keymap, &unbound) {
+        Route::Terminal(bytes) => {
+            assert_eq!(bytes, vec![0x03], "ctrl+c is encoded as a control byte")
+        }
+        other => panic!("ctrl+c was consumed: {other:?}"),
+    }
+    let letter = Press::new("x", "x", false, false, false);
+    match route(&keymap, &letter) {
+        Route::Terminal(bytes) => assert_eq!(bytes, b"x"),
+        other => panic!("x was consumed: {other:?}"),
+    }
+    let palette = Press::new("p", "p", true, false, true);
+    assert!(
+        matches!(route(&keymap, &palette), Route::Consumed { action, .. } if action == "palette")
+    );
+}
+
+#[test]
+fn server_keymap_replaces_defaults_and_forwards_unknown_actions() {
+    let payload = serde_json::json!({
+        "bindings": [
+            { "keys": ["ctrl+k"], "action": "change_session" },
+            { "keys": ["ctrl+shift+p"], "action": "client.key.forward" }
+        ]
+    });
+    let keymap = keymap::keymap_from_server(&payload);
+    assert!(
+        keymap.get("ctrl+shift+t").is_none(),
+        "a chord the server left out is unbound"
+    );
+    assert_eq!(keymap.get("ctrl+k").unwrap().action, "change_session");
+    let forwarded = Press::new("p", "", true, false, true);
+    assert!(matches!(route(&keymap, &forwarded), Route::ServerKey));
+    let letter = Press::new("x", "x", false, false, false);
+    assert!(matches!(route(&keymap, &letter), Route::Terminal(bytes) if bytes == b"x"));
+}
+
+#[test]
+fn colors_toml_parses_and_second_write_is_a_change() {
+    let dir = temp_dir("theme");
+    let path = dir.join("colors.toml");
+    std::fs::write(
+        &path,
+        "background = \"#111111\"\nforeground = \"#eeeeee\"\naccent = \"#ff0000\"\n",
+    )
+    .unwrap();
+    let mut watch = ThemeWatch::open(&dir);
+    let first = watch.snapshot().clone();
+    assert!(!first.changed, "the first read is the baseline");
+    assert!(!first.fallback);
+    assert_eq!(first.palette.background, "#111111");
+    assert_eq!(first.palette.foreground, "#eeeeee");
+    assert_eq!(first.palette.accent, "#ff0000");
+    assert_eq!(
+        first.palette.ansi[0], "#111111",
+        "terminal black follows background"
+    );
+    assert_eq!(
+        first.palette.ansi[1], "#ff0000",
+        "a missing red follows accent"
+    );
+    assert_eq!(first.palette.ansi[7], "#eeeeee");
+    std::fs::write(
+        &path,
+        "background = \"#222222\"\nforeground = \"#f8f8f8\"\naccent = \"#00ff00\"\nred = \"#aa0000\"\n",
+    )
+    .unwrap();
+    let second = watch.poll();
+    assert!(second.changed, "a second write of colors.toml is a change");
+    assert_eq!(second.palette.background, "#222222");
+    assert_eq!(
+        second.palette.ansi[0], "#222222",
+        "terminal colors moved with colors.toml"
+    );
+    assert_eq!(second.palette.ansi[1], "#aa0000");
+    assert_eq!(second.palette.foreground, "#f8f8f8");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn absent_theme_directory_uses_the_fallback_palette() {
+    let dir = temp_dir("missing-theme");
+    let _ = std::fs::remove_dir_all(&dir);
+    let watch = ThemeWatch::open(&dir);
+    assert!(watch.snapshot().fallback);
+    assert_eq!(watch.snapshot().palette, theme::fallback_palette());
+    assert_eq!(watch.snapshot().font.is_empty(), false);
+    let live = ThemeWatch::system();
+    assert!(!live.snapshot().palette.background.is_empty());
+}
+
+#[test]
+fn osc_7501_maps_to_working_waiting_and_failed() {
+    assert_eq!(activity::map_state("working"), Some(Activity::Working));
+    assert_eq!(activity::map_state("blocked"), Some(Activity::Waiting));
+    assert_eq!(activity::map_state("error"), Some(Activity::Failed));
+    assert_eq!(activity::map_state("done"), Some(Activity::Finished));
+    let record = activity::parse_report("state=working:id=brew").unwrap();
+    assert_eq!(record.activity, Activity::Working);
+    let waiting = activity::parse_report("state=blocked").unwrap();
+    assert_eq!(waiting.activity, Activity::Waiting);
+    let failed = activity::parse_report("state=error").unwrap();
+    assert_eq!(failed.activity, Activity::Failed);
+
+    let mut terminal = Terminal::blank(40, 8);
+    terminal.set_focus(false, true);
+    let effect = terminal.feed(b"\x1b]7501;state=blocked\x07");
+    assert_eq!(effect.activity, Activity::Waiting);
+    assert_eq!(terminal.activity, Activity::Waiting);
+}
+
+#[test]
+fn unfocused_wait_failure_or_finish_requests_one_notification_and_one_sound() {
+    for activity in [Activity::Waiting, Activity::Failed, Activity::Finished] {
+        let attention = activity::attention_for(activity, false, true, "build", "session");
+        assert_eq!(attention.notification.iter().count(), 1, "{activity:?}");
+        assert_eq!(attention.sound.iter().count(), 1, "{activity:?}");
+        assert!(attention.requests_one_of_each());
+    }
+    let mut terminal = Terminal::blank(40, 8);
+    terminal.set_focus(false, false);
+    let effect = terminal.feed(b"\x1b]7501;state=error\x07");
+    assert_eq!(effect.activity, Activity::Failed);
+    assert_eq!(effect.attention.notification.iter().count(), 1);
+    assert_eq!(effect.attention.sound.iter().count(), 1);
+    let again = terminal.feed(b"\x1b]7501;state=done\x07");
+    assert_eq!(again.activity, Activity::Finished);
+    assert_eq!(again.attention.notification.iter().count(), 1);
+    assert_eq!(again.attention.sound.iter().count(), 1);
+}
+
+#[test]
+fn focused_tab_requests_no_notification_or_sound() {
+    for activity in [
+        Activity::Waiting,
+        Activity::Failed,
+        Activity::Finished,
+        Activity::Working,
+    ] {
+        let attention = activity::attention_for(activity, true, true, "build", "session");
+        assert!(attention.notification.is_none(), "{activity:?}");
+        assert!(attention.sound.is_none(), "{activity:?}");
+    }
+    let mut terminal = Terminal::blank(40, 8);
+    let effect = terminal.feed(b"\x1b]7501;state=blocked\x07");
+    assert_eq!(effect.activity, Activity::Waiting);
+    assert!(effect.attention.notification.is_none());
+    assert!(effect.attention.sound.is_none());
+    let working = activity::attention_for(Activity::Working, false, false, "build", "session");
+    assert!(working.notification.is_none());
+    assert!(working.sound.is_none());
+}
+
+#[test]
+fn osc_52_over_8mib_or_from_an_unfocused_terminal_is_dropped_and_a_read_is_never_answered() {
+    let mut gate = ClipboardGate::default();
+    assert_eq!(gate.take("?", true), CopyOutcome::ReadIgnored);
+    assert_eq!(gate.take("", true), CopyOutcome::ReadIgnored);
+    assert_eq!(gate.reads_answered(), 0);
+    assert!(gate.reply().is_none());
+
+    let oversized = vec![b'a'; MAX_COPY_BYTES + 1];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&oversized);
+    assert!(matches!(gate.take(&encoded, true), CopyOutcome::Dropped(_)));
+    assert!(gate.text().is_none());
+    assert!(matches!(
+        gate.take_bytes(&oversized, true),
+        CopyOutcome::Dropped(_)
+    ));
+
+    assert!(matches!(gate.take("YQ==", false), CopyOutcome::Dropped(_)));
+    assert_eq!(gate.take("YQ==", true), CopyOutcome::Accepted);
+    assert_eq!(gate.text(), Some("a"));
+    assert_eq!(gate.take("Yg==", true), CopyOutcome::Accepted);
+    assert_eq!(gate.text(), Some("b"), "last write wins");
+    assert_eq!(gate.reads_answered(), 0);
+    assert!(gate.reply().is_none());
+
+    let mut hidden = Terminal::blank(20, 4);
+    hidden.set_focus(false, true);
+    let effect = hidden.feed(b"\x1b]52;c;YQ==\x07");
+    assert!(matches!(effect.clipboard, Some(CopyOutcome::Dropped(_))));
+    assert!(effect.reply.is_none());
+    assert_eq!(hidden.clipboard.reads_answered(), 0);
+    let query = hidden.feed(b"\x1b]52;c;?\x07");
+    assert!(matches!(query.clipboard, Some(CopyOutcome::ReadIgnored)));
+    assert!(query.reply.is_none());
+    assert_eq!(hidden.clipboard.reads_answered(), 0);
+}
+
+#[test]
+fn control_connection_speaks_hello_and_a_request_from_its_start_state() {
+    let path = temp_dir("sock").join("rex.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (hello_tx, hello_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        read_http(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: rex.control.v1\r\n\r\n")
+            .unwrap();
+        let (_opcode, hello) = read_client_frame(&mut stream).expect("hello");
+        hello_tx.send(hello).unwrap();
+        write_server_text(
+            &mut stream,
+            r#"{"type":"welcome","protocol":"rex.control.v1","client":{"id":"client-1","reconnect_token":"token-1"},"api_revision":37}"#,
+        );
+        let (_opcode, request) = read_client_frame(&mut stream).expect("request");
+        let value: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        let id = value["id"].as_str().unwrap();
+        let response = format!(
+            r#"{{"type":"response","id":"{id}","payload":{{"attach_all":{{"sessions":[{{"session_id":"s1","label":"bold-fjord"}}]}}}}}}"#
+        );
+        write_server_text(&mut stream, &response);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let mut client = tono_omarchy::protocol::ControlClient::connect(&path).expect("connect");
+    let hello = String::from_utf8(hello_rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    assert!(hello.contains("\"type\":\"hello\""), "{hello}");
+    assert!(hello.contains("\"api_revision\":12"), "{hello}");
+    assert!(hello.contains("\"api_min_revision\":10"), "{hello}");
+    assert_eq!(client.client_id, "client-1");
+    assert_eq!(client.reconnect_token, "token-1");
+    assert_eq!(client.api_revision, 37);
+    let payload = client
+        .call(
+            "session.bootstrap",
+            serde_json::json!({ "event_scope": "all", "attach_session_ids": [] }),
+        )
+        .unwrap();
+    let sessions = tono_omarchy::view::parse_sessions(
+        payload
+            .get("attach_all")
+            .and_then(|value| value.get("sessions")),
+    );
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, "s1");
+    assert_eq!(sessions[0].label, "bold-fjord");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn fresh_snapshot_hello_never_resumes_and_the_tail_is_what_is_shown() {
+    let plan = stream::reconnect_plan();
+    assert!(plan.fresh_snapshot);
+    assert!(!plan.sends_resume);
+    let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 16]);
+    let path = temp_dir("data").join("rex.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        read_http(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: rex.data.terminal.v1\r\n\r\n")
+            .unwrap();
+        let (opcode, hello) = read_client_frame(&mut stream).expect("data hello");
+        frame_tx.send((opcode, hello)).unwrap();
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = stream::WELCOME;
+        welcome[24] = 7;
+        write_server_binary(&mut stream, &welcome);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let client =
+        tono_omarchy::protocol::DataClient::open_fresh(&path, &ticket).expect("data connect");
+    assert_eq!(client.nonce, 7);
+    let (opcode, hello) = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(opcode, 0x2);
+    assert_eq!(hello, stream::hello_frame(&[0u8; 16]));
+    assert_eq!(hello[0], stream::HELLO);
+    assert_ne!(hello[0], stream::RESUME);
+
+    let mut bytes = b"GHOSTSNP".to_vec();
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&6u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(b"MARKER\r\n");
+    assert_eq!(stream::snapshot_len(&bytes).unwrap(), Some(20));
+    let mut terminal = Terminal::blank(80, 24);
+    terminal.feed(b"stale");
+    let skipped = terminal.restore_stream(&bytes).unwrap();
+    assert_eq!(skipped, 20);
+    assert_eq!(terminal.text(), "MARKER");
+    assert!(!terminal.text().contains("GHOSTSNP"));
+    assert!(
+        !terminal.text().contains("stale"),
+        "a reconnect replaces the grid"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn mouse_reports_only_when_the_program_enables_tracking() {
+    let mut modes = MouseModes::default();
+    assert!(mouse::mouse_report(&modes, MouseButton::Left, 1, 1, true).is_none());
+    let mut terminal = Terminal::blank(80, 24);
+    terminal.feed(b"\x1b[?1000h");
+    modes = terminal.mouse.clone();
+    let report =
+        mouse::mouse_report(&modes, MouseButton::Left, 2, 3, true).expect("tracking is on");
+    assert!(!report.is_empty());
+    terminal.feed(b"\x1b[?1006h");
+    let sgr = mouse::mouse_report(&terminal.mouse, MouseButton::Left, 2, 3, true).unwrap();
+    let text = String::from_utf8(sgr).unwrap();
+    assert!(text.contains("\u{1b}[<0;2;3M"), "{text:?}");
+    terminal.feed(b"\x1b[?1000l");
+    assert!(mouse::mouse_report(&terminal.mouse, MouseButton::Left, 1, 1, true).is_none());
+}
+
+#[test]
+fn inline_kitty_image_is_shown_and_file_or_shared_memory_is_refused() {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[9, 8, 7, 255]).unwrap();
+    }
+    let payload = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let mut images = KittyImages::default();
+    match images.command("a=T,f=100,t=d", &payload) {
+        ImageOutcome::Shown(image) => {
+            assert_eq!(image.width, 1);
+            assert_eq!(image.height, 1);
+            assert_eq!(&image.rgba[..4], &[9, 8, 7, 255]);
+        }
+        other => panic!("inline png was not shown: {other:?}"),
+    }
+    assert_eq!(images.images.len(), 1);
+    match images.command("a=T,f=100", &payload) {
+        ImageOutcome::Shown(_) => {}
+        other => panic!("omitted t defaults to inline and should show: {other:?}"),
+    }
+    for (params, word) in [("t=f", "file"), ("t=t", "temporary"), ("t=s", "shared")] {
+        match images.command(params, "/no/such/path") {
+            ImageOutcome::Refused { reason } => assert!(reason.contains(word), "{reason}"),
+            other => panic!("{params} was not refused: {other:?}"),
+        }
+    }
+    assert_eq!(images.images.len(), 2, "refused commands add no image");
+
+    let mut terminal = Terminal::blank(20, 5);
+    let sequence = format!("\u{1b}_Ga=T,f=100,t=d;{payload}\u{1b}\\");
+    let effect = terminal.feed(sequence.as_bytes());
+    assert!(matches!(
+        effect.images.first(),
+        Some(ImageOutcome::Shown(_))
+    ));
+    assert_eq!(terminal.images().len(), 1);
+    let refused = format!("\u{1b}_Gt=f;{payload}\u{1b}\\");
+    let effect = terminal.feed(refused.as_bytes());
+    assert!(matches!(
+        effect.images.first(),
+        Some(ImageOutcome::Refused { .. })
+    ));
+    assert_eq!(terminal.images().len(), 1);
+}
+
+#[test]
+fn workspace_lists_commands_sessions_tabs_and_machines_and_the_last_tab_closes_the_session() {
+    assert_eq!(workspace::close_decision(2, false), CloseDecision::Ask);
+    assert_eq!(
+        workspace::close_decision(1, true),
+        CloseDecision::DestroySession
+    );
+    assert_eq!(workspace::close_decision(2, true), CloseDecision::CloseTab);
+
+    let mut workspace = Workspace::new("This machine");
+    workspace.new_session();
+    workspace.new_tab();
+    workspace.apply("split_right", None);
+    let panes = workspace.selected_session().unwrap().tabs[0].panes.len();
+    assert!(panes >= 1);
+    workspace.palette = Some(PaletteKind::Commands);
+    let entries = workspace.palette_entries(&Keymap::defaults());
+    assert!(entries.iter().any(|entry| entry.starts_with("command ")));
+    assert!(entries.iter().any(|entry| entry.starts_with("session ")));
+    assert!(entries.iter().any(|entry| entry.starts_with("tab ")));
+    assert!(entries.iter().any(|entry| entry.starts_with("machine ")));
+
+    workspace.apply("close_tab", None);
+    assert!(workspace.confirming.is_some(), "close asks first");
+    assert_eq!(workspace.machine().sessions[0].tabs.len(), 2);
+    workspace.apply("close_tab", None);
+    assert_eq!(
+        workspace.machine().sessions[0].tabs.len(),
+        1,
+        "a confirmed close removes one tab"
+    );
+    workspace.apply("close_tab", None);
+    workspace.apply("close_tab", None);
+    assert!(
+        workspace.machine().sessions.is_empty(),
+        "the last tab closes the session"
+    );
+}
+
+#[test]
+fn server_path_and_state_dir_stay_out_of_the_tono_directories() {
+    let path = drive::server_path(Some("unix:///tmp/example/rex.sock")).unwrap();
+    assert_eq!(path, PathBuf::from("/tmp/example/rex.sock"));
+    assert!(drive::server_path(Some("rex.sock")).is_err());
+    assert_eq!(drive::state_dir().file_name().unwrap(), "tono-omarchy");
+    assert_eq!(drive::config_dir().file_name().unwrap(), "tono-omarchy");
+}
+
+#[test]
+fn rex_apc_with_the_wrong_nonce_stays_program_output() {
+    let mut scanner = stream::StreamScanner::new(9);
+    let bytes = b"\x1b_rex1;4;{\"type\":\"resize\"}\x1b\\hi";
+    let pieces = scanner.feed(bytes);
+    assert!(pieces.iter().any(|piece| matches!(piece, Piece::Output(bytes) if bytes.windows(2).any(|window| window == b"hi"))));
+    let mut matched = stream::StreamScanner::new(4);
+    let pieces = matched.feed(b"\x1b_rex1;4;{\"type\":\"resize\",\"cols\":80}\x1b\\");
+    assert!(pieces
+        .iter()
+        .any(|piece| matches!(piece, Piece::Message(_))));
+}
+
+fn chords_from_shortcut_table(markdown: &str) -> BTreeSet<String> {
+    let start = markdown
+        .find("## Shortcuts and the command palette")
+        .expect("shortcut section");
+    let mut end = markdown[start + 1..]
+        .find("\n## ")
+        .map(|index| start + 1 + index)
+        .unwrap_or(markdown.len());
+    if let Some(relative) = markdown[start..end].find("\nTabs are numbered") {
+        end = start + relative;
+    }
+    let mut chords = BTreeSet::new();
+    for line in markdown[start..end].lines() {
+        if !line.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = line
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        if cells.is_empty() {
+            continue;
+        }
+        let keys = cells[0];
+        if keys == "Keys" || keys.starts_with('-') || !keys.contains('+') {
+            continue;
+        }
+        for chord in expand_keys_cell(keys) {
+            chords.insert(tono_omarchy::normalize_chord(&chord));
+        }
+    }
+    chords
+}
+
+fn expand_keys_cell(cell: &str) -> Vec<String> {
+    let mut chords = Vec::new();
+    let normalized = cell.replace(" or ", ", ");
+    for clause in normalized.split(',') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_lowercase();
+        if lower.contains("mouse") && lower.contains("back") && lower.contains("forward") {
+            chords.push("mouse:back".into());
+            chords.push("mouse:forward".into());
+            continue;
+        }
+        if lower.contains("right click") {
+            chords.push("mouse:right".into());
+            continue;
+        }
+        if lower.replace(' ', "") == "ctrl+click" {
+            chords.push("mouse:ctrl+click".into());
+            continue;
+        }
+        let pieces: Vec<&str> = clause
+            .split(" / ")
+            .map(str::trim)
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        let mut previous_mods: Vec<String> = Vec::new();
+        for piece in pieces {
+            if piece.to_lowercase().contains("arrows") {
+                let prefix = piece
+                    .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
+                    .trim_end_matches('+');
+                for direction in ["left", "right", "up", "down"] {
+                    chords.push(format!("{prefix}+{direction}"));
+                }
+                continue;
+            }
+            if let Some(range) = expand_ellipsis(piece) {
+                chords.extend(range);
+                continue;
+            }
+            if piece.contains('+') {
+                previous_mods = piece
+                    .split('+')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .split_last()
+                    .map(|(_key, mods)| mods.iter().map(|item| (*item).to_string()).collect())
+                    .unwrap_or_default();
+                chords.push(piece.to_string());
+            } else if !previous_mods.is_empty() {
+                chords.push(format!("{}+{piece}", previous_mods.join("+")));
+            } else {
+                chords.push(piece.to_string());
+            }
+        }
+    }
+    chords
+}
+
+fn expand_ellipsis(piece: &str) -> Option<Vec<String>> {
+    let (left, right) = piece.split_once('…').or_else(|| piece.split_once("..."))?;
+    let (prefix, start) = left.trim().rsplit_once('+')?;
+    let (_, end) = right.trim().rsplit_once('+')?;
+    let start: i32 = start.parse().ok()?;
+    let end: i32 = end.parse().ok()?;
+    Some(
+        (start..=end)
+            .map(|number| format!("{prefix}+{number}"))
+            .collect(),
+    )
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "tono-omarchy-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn read_http(stream: &mut UnixStream) {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        buf.push(byte[0]);
+        assert!(buf.len() < 8192);
+    }
+}
+
+fn read_client_frame(stream: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).ok()?;
+    let opcode = header[0] & 0x0f;
+    let masked = header[1] & 0x80 != 0;
+    let mut len = (header[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload).ok()?;
+    }
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+fn write_server_text(stream: &mut UnixStream, text: &str) {
+    write_server_frame(stream, 0x1, text.as_bytes());
+}
+
+fn write_server_binary(stream: &mut UnixStream, payload: &[u8]) {
+    write_server_frame(stream, 0x2, payload);
+}
+
+fn write_server_frame(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
+    let mut frame = vec![0x80 | opcode];
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() < 65536 {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).unwrap();
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tono
+GenericName=Rex terminal
+Comment=Native Omarchy client for Rex
+Exec=tono-omarchy
+Icon=tono
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true
+Keywords=rex;terminal;omarchy;

@@ -23,6 +23,9 @@ creds.properties
 /native/out/
 /native/out-wasm/
 
+# Native Omarchy client
+/omarchy-client/target/
+
 # JVM crash logs
 hs_err_pid*.log
 

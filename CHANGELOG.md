@@ -8,6 +8,7 @@ Everything since the repository was first published.
 
 ### Added
 
+- **A native Omarchy client.** `tono-omarchy` is a Rust program that opens a Wayland window, follows the Omarchy 4.6 theme, and talks to Rex. It does not use Java.
 - **Select and copy text.** Drag to select, double-click for a word, triple-click for a line; Ctrl+Shift+C copies and Ctrl+Shift+A selects everything. Shift+drag selects even over a program that uses the mouse.
 - **Copy on Selection and Primary Selection**, both off by default. With Primary Selection on, the middle button pastes what was last selected. In a browser, which has no primary selection, the clipboard stands in for it.
 - **Paste or drop files and images.** Pasting a screenshot or dropping files on a pane uploads them to the terminal's machine and types their paths, ready for a coding agent.
