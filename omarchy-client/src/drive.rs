@@ -39,6 +39,9 @@ pub fn drive(config: DriveConfig, model: Arc<Mutex<UiModel>>, keys: Receiver<Key
                         "connection dropped: {error}. reloading from a fresh snapshot"
                     ));
                 }
+                if matches!(keys.try_recv(), Err(TryRecvError::Disconnected)) {
+                    return;
+                }
                 attempt += 1;
                 let pause = Duration::from_millis(300 * attempt.min(10) as u64);
                 thread::sleep(pause);

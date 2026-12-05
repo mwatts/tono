@@ -347,6 +347,270 @@ fn fresh_snapshot_hello_never_resumes_and_the_tail_is_what_is_shown() {
 }
 
 #[test]
+fn prior_snapshot_text_is_visible_after_restore() {
+    let bytes = snapshot_with_cells(16, 3, "PRIOR_CELL", 1, b"AFTER");
+    assert!(
+        !bytes
+            .windows(b"PRIOR_CELL".len())
+            .any(|window| window == b"PRIOR_CELL"),
+        "prior text is stored as cell words, so a raw copy of the snapshot cannot show it"
+    );
+    let mut terminal = Terminal::blank(80, 24);
+    terminal.feed(b"stale-grid");
+    let consumed = terminal.restore_stream(&bytes).unwrap();
+    assert!(consumed < bytes.len());
+    assert_eq!(terminal.text(), "PRIOR_CELL\nAFTER");
+    assert!(!terminal.text().contains("stale-grid"));
+    assert!(!terminal.text().contains("GHOSTSNP"));
+    assert!(!terminal.text().contains("STALE"));
+}
+
+#[test]
+fn dropped_connection_retries_from_a_fresh_snapshot() {
+    let ticket = [7u8; 16];
+    let ticket_text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
+    let dir = temp_dir("retry");
+    let path = dir.join("rex.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let generation = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_hellos = std::sync::Arc::clone(&hellos);
+    let accept_generation = std::sync::Arc::clone(&generation);
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let hellos = std::sync::Arc::clone(&accept_hellos);
+            let generation = std::sync::Arc::clone(&accept_generation);
+            let ticket_text = ticket_text.clone();
+            std::thread::spawn(move || {
+                serve_rex(stream, &ticket_text, &hellos, &generation);
+            });
+        }
+    });
+
+    let (key_tx, key_rx) = std::sync::mpsc::channel();
+    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let drive_model = std::sync::Arc::clone(&model);
+    let server = path.clone();
+    let state_dir = dir.join("state");
+    let worker = std::thread::spawn(move || {
+        drive::drive(
+            drive::DriveConfig {
+                server,
+                type_text: None,
+                state_dir,
+            },
+            drive_model,
+            key_rx,
+        );
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    while std::time::Instant::now() < deadline {
+        if model.lock().unwrap().terminal.text().contains("PRIOR_CELL") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    drop(key_tx);
+    let _ = worker.join();
+    let text = model.lock().unwrap().terminal.text();
+    assert!(
+        text.contains("PRIOR_CELL"),
+        "the retry must show the new snapshot's cells, got {text:?}"
+    );
+    assert!(
+        !text.contains("STALE_CELL"),
+        "the retry must not keep the dropped stream's cells, got {text:?}"
+    );
+    let recorded = hellos.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 2,
+        "a dropped data stream must be opened again, saw {} hellos",
+        recorded.len()
+    );
+    let expected = stream::hello_frame(&ticket);
+    for hello in &recorded {
+        assert_eq!(hello, &expected, "each open must be a fresh HELLO");
+        assert_eq!(hello[0], stream::HELLO);
+        assert_ne!(hello[0], stream::RESUME);
+        assert_ne!(hello.len(), 25, "RESUME is 25 bytes");
+    }
+}
+
+fn serve_rex(
+    mut stream: UnixStream,
+    ticket: &str,
+    hellos: &std::sync::Mutex<Vec<Vec<u8>>>,
+    generation: &std::sync::atomic::AtomicUsize,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let header = read_http_text(&mut stream);
+    let data = header.contains("GET /api/data");
+    let protocol = if data {
+        "rex.data.terminal.v1"
+    } else {
+        "rex.control.v1"
+    };
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+    );
+    if stream.write_all(response.as_bytes()).is_err() {
+        return;
+    }
+    if data {
+        let Some((opcode, hello)) = read_client_frame(&mut stream) else {
+            return;
+        };
+        if opcode != 0x2 {
+            return;
+        }
+        hellos.lock().unwrap().push(hello);
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = stream::WELCOME;
+        welcome[24] = 9;
+        write_server_binary(&mut stream, &welcome);
+        let which = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let line = if which == 0 {
+            "STALE_CELL"
+        } else {
+            "PRIOR_CELL"
+        };
+        let snapshot = snapshot_with_cells(16, 3, line, 1, b"");
+        write_server_binary(&mut stream, &snapshot);
+        if which == 0 {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            let _ = stream.set_read_timeout(None);
+            while read_client_frame(&mut stream).is_some() {}
+        }
+        return;
+    }
+    loop {
+        let Some((opcode, payload)) = read_client_frame(&mut stream) else {
+            break;
+        };
+        if opcode == 0x8 {
+            break;
+        }
+        if opcode == 0x9 {
+            write_server_frame(&mut stream, 0xA, &payload);
+            continue;
+        }
+        if opcode != 0x1 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let kind = value
+            .get("type")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        if kind == "hello" {
+            write_server_text(
+                &mut stream,
+                r#"{"type":"welcome","protocol":"rex.control.v1","client":{"id":"client-1","reconnect_token":"token-1"},"api_revision":37}"#,
+            );
+            continue;
+        }
+        if kind != "request" {
+            continue;
+        }
+        let id = value
+            .get("id")
+            .and_then(|item| item.as_str())
+            .unwrap_or("0");
+        let method = value
+            .get("method")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        let body = match method {
+            "session.bootstrap" => {
+                r#"{"attach_all":{"sessions":[{"session_id":"s1","label":"bold-fjord"}]}}"#
+                    .to_string()
+            }
+            "session.attach" => {
+                r#"{"view":{"session_id":"s1","label":"bold-fjord","active_window_id":"w1","windows":[{"window_id":"w1","focused_block_id":"b1","layers":[{"layout":{"block_id":"b1"},"blocks":[{"block_id":"b1","creator_name":"com.superlogical.terminal"}]}]}]}}"#.to_string()
+            }
+            "data.connect" => format!(r#"{{"ticket":"{ticket}"}}"#),
+            _ => "{}".to_string(),
+        };
+        write_server_text(
+            &mut stream,
+            &format!(r#"{{"type":"response","id":"{id}","payload":{body}}}"#),
+        );
+    }
+}
+
+/// A version-1 snapshot whose viewport row 0 is `line`, encoded the way Rex writes cells:
+/// three style entries to skip, then 4-byte cell words.
+fn snapshot_with_cells(cols: u16, rows: u16, line: &str, cursor_y: u16, tail: &[u8]) -> Vec<u8> {
+    assert!(line.len() <= cols as usize);
+    assert!(cursor_y < rows);
+    let mut out = b"GHOSTSNP".to_vec();
+    out.extend_from_slice(&1u16.to_le_bytes());
+    let mut terminal = vec![0u8; 23];
+    terminal[0..2].copy_from_slice(&cols.to_le_bytes());
+    terminal[2..4].copy_from_slice(&rows.to_le_bytes());
+    push_record(&mut out, 1, &terminal);
+    let mut screen = vec![0u8; 16];
+    screen[2..4].copy_from_slice(&1u16.to_le_bytes());
+    screen[14..16].copy_from_slice(&cursor_y.to_le_bytes());
+    push_record(&mut out, 2, &screen);
+    let mut page = Vec::new();
+    page.extend_from_slice(&cols.to_le_bytes());
+    page.extend_from_slice(&rows.to_le_bytes());
+    page.extend_from_slice(&3u16.to_le_bytes());
+    page.extend_from_slice(&0u16.to_le_bytes());
+    page.extend_from_slice(&[0u8; 12]);
+    page.extend(std::iter::repeat(0u8).take(3 * 18));
+    for row in 0..rows {
+        if row == 0 {
+            page.push(0x20);
+            page.extend_from_slice(&(line.chars().count() as u16).to_le_bytes());
+            for ch in line.chars() {
+                let word = (ch as u32) << 2;
+                page.extend_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            page.push(0);
+            page.extend_from_slice(&0u16.to_le_bytes());
+        }
+    }
+    page.extend_from_slice(&0u32.to_le_bytes());
+    push_record(&mut out, 3, &page);
+    push_record(&mut out, 6, &[]);
+    out.extend_from_slice(tail);
+    out
+}
+
+fn push_record(out: &mut Vec<u8>, tag: u16, payload: &[u8]) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn read_http_text(stream: &mut UnixStream) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).is_err() {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.len() > 8192 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
 fn mouse_reports_only_when_the_program_enables_tracking() {
     let mut modes = MouseModes::default();
     assert!(mouse::mouse_report(&modes, MouseButton::Left, 1, 1, true).is_none());

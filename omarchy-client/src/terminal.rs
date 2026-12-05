@@ -1,11 +1,11 @@
-//! A terminal grid. A stream is restored by discarding the previous grid, skipping the
-//! Ghostty snapshot, and applying only the output that follows.
+//! A terminal grid. A stream is restored by discarding the previous grid, painting the
+//! Ghostty snapshot's viewport cells, and then applying the output that follows.
 
 use crate::activity::{self, Activity, Attention, StatusRecord};
 use crate::clipboard::{ClipboardGate, CopyOutcome};
 use crate::kitty::{ImageOutcome, InlineImage, KittyImages};
 use crate::mouse::{self, MouseModes};
-use crate::stream::snapshot_len;
+use crate::stream::{self, snapshot_len};
 
 #[derive(Clone, Debug)]
 pub struct Cell {
@@ -114,8 +114,9 @@ impl Terminal {
         &self.images.images
     }
 
-    /// Replace this terminal with the snapshot's following output. Previous cells are dropped,
-    /// so a reconnect does not resume the old grid.
+    /// Replace this terminal from a fresh snapshot. Previous cells are dropped, the snapshot
+    /// viewport is painted, and only the bytes after the snapshot are then fed. A reconnect
+    /// does not resume the old grid.
     pub fn restore_stream(&mut self, bytes: &[u8]) -> Result<usize, String> {
         let Some(length) = snapshot_len(bytes)? else {
             return Err("the snapshot is incomplete".into());
@@ -127,6 +128,24 @@ impl Terminal {
         *self = Terminal::blank(cols, rows);
         self.focused = focused;
         self.window_focused = window_focused;
+        if let Some(screen) = stream::snapshot_screen(&bytes[..length])? {
+            self.cols = screen.cols.max(1);
+            self.rows = screen.rows.max(1);
+            self.cells = screen
+                .cells
+                .into_iter()
+                .map(|ch| Cell {
+                    ch,
+                    fg: self.fg,
+                    bg: self.bg,
+                })
+                .collect();
+            if self.cells.len() != self.cols * self.rows {
+                return Err("the snapshot viewport does not match its size".into());
+            }
+            self.cursor_x = screen.cursor_x.min(self.cols - 1);
+            self.cursor_y = screen.cursor_y.min(self.rows - 1);
+        }
         self.feed(&bytes[length..]);
         Ok(length)
     }
