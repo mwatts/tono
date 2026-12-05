@@ -960,6 +960,80 @@ fn a_new_window_attaches_its_own_snapshot_and_focus_returns() {
 }
 
 #[test]
+fn a_new_session_attaches_before_data_connect_and_shows_its_cells() {
+    let dir = temp_dir("new-session");
+    let path = dir.join("rex.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let rejected = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_hellos = std::sync::Arc::clone(&hellos);
+    let accept_rejected = std::sync::Arc::clone(&rejected);
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let hellos = std::sync::Arc::clone(&accept_hellos);
+            let rejected = std::sync::Arc::clone(&accept_rejected);
+            std::thread::spawn(move || serve_new_session(stream, &hellos, &rejected));
+        }
+    });
+
+    let (key_tx, key_rx) = std::sync::mpsc::channel();
+    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let drive_model = std::sync::Arc::clone(&model);
+    let server = path.clone();
+    let state_dir = dir.join("state");
+    let worker = std::thread::spawn(move || {
+        drive::drive(
+            drive::DriveConfig {
+                server,
+                type_text: None,
+                state_dir,
+            },
+            drive_model,
+            key_rx,
+        );
+    });
+
+    assert!(
+        wait_for_text(&model, "OLD_CELL", Duration::from_secs(12)),
+        "the first session's snapshot should be showing, got {:?}",
+        model.lock().unwrap().terminal.text()
+    );
+    key_tx
+        .send(ClientEvent::Key(Press::new("n", "", true, false, true)))
+        .unwrap();
+    assert!(
+        wait_for_text(&model, "NEW_CELL", Duration::from_secs(12)),
+        "the new session's snapshot should load after session.attach, got {:?}",
+        model.lock().unwrap().terminal.text()
+    );
+    let text = model.lock().unwrap().terminal.text();
+    assert!(
+        !text.contains("OLD_CELL"),
+        "the new session replaces the previous grid, got {text:?}"
+    );
+    assert_eq!(
+        rejected.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "data.connect ran before session.attach"
+    );
+    drop(key_tx);
+    let _ = worker.join();
+    let recorded = hellos.lock().unwrap().clone();
+    let old = stream::hello_frame(&[1u8; 16]);
+    let fresh = stream::hello_frame(&[3u8; 16]);
+    assert!(recorded.iter().any(|hello| hello == &old));
+    assert!(recorded.iter().any(|hello| hello == &fresh));
+    for hello in &recorded {
+        assert_eq!(hello[0], stream::HELLO);
+        assert_ne!(hello[0], stream::RESUME);
+        assert_eq!(hello.len(), 17);
+    }
+}
+
+#[test]
 fn prepare_feed_requests_one_notification_and_one_sound_only_when_unfocused() {
     let mut model = tono_omarchy::model::UiModel::new();
     model.workspace.new_session();
@@ -1234,6 +1308,141 @@ fn serve_switch(mut stream: UnixStream, hellos: &std::sync::Mutex<Vec<Vec<u8>>>)
                 } else {
                     [1u8; 16]
                 };
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
+                format!(r#"{{"ticket":"{encoded}"}}"#)
+            }
+            _ => "{}".to_string(),
+        };
+        write_server_text(
+            &mut stream,
+            &format!(r#"{{"type":"response","id":"{id}","payload":{body}}}"#),
+        );
+    }
+}
+
+/// `data.connect` succeeds only after `session.attach` for that session. Bootstrap does not count.
+fn serve_new_session(
+    mut stream: UnixStream,
+    hellos: &std::sync::Mutex<Vec<Vec<u8>>>,
+    rejected: &std::sync::atomic::AtomicUsize,
+) {
+    let header = read_http_text(&mut stream);
+    let data = header.contains("GET /api/data");
+    let protocol = if data {
+        "rex.data.terminal.v1"
+    } else {
+        "rex.control.v1"
+    };
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+    );
+    if stream.write_all(response.as_bytes()).is_err() {
+        return;
+    }
+    if data {
+        let Some((opcode, hello)) = read_client_frame(&mut stream) else {
+            return;
+        };
+        if opcode != 0x2 || hello.first() != Some(&stream::HELLO) {
+            return;
+        }
+        hellos.lock().unwrap().push(hello.clone());
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = stream::WELCOME;
+        welcome[24] = 9;
+        write_server_binary(&mut stream, &welcome);
+        let line = if hello.get(1) == Some(&3) {
+            "NEW_CELL"
+        } else {
+            "OLD_CELL"
+        };
+        write_server_binary(&mut stream, &snapshot_with_cells(16, 3, line, 1, b""));
+        while read_client_frame(&mut stream).is_some() {}
+        return;
+    }
+    let mut attached = BTreeSet::new();
+    loop {
+        let Some((opcode, payload)) = read_client_frame(&mut stream) else {
+            break;
+        };
+        if opcode == 0x8 {
+            break;
+        }
+        if opcode == 0x9 {
+            write_server_frame(&mut stream, 0xA, &payload);
+            continue;
+        }
+        if opcode != 0x1 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let kind = value
+            .get("type")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        if kind == "hello" {
+            write_server_text(
+                &mut stream,
+                r#"{"type":"welcome","protocol":"rex.control.v1","client":{"id":"client-1","reconnect_token":"token-1"},"api_revision":37}"#,
+            );
+            continue;
+        }
+        if kind != "request" {
+            continue;
+        }
+        let id = value
+            .get("id")
+            .and_then(|item| item.as_str())
+            .unwrap_or("0");
+        let method = value
+            .get("method")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        let session_id = value
+            .pointer("/payload/session_id")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        if method == "session.attach" && !session_id.is_empty() {
+            attached.insert(session_id.to_string());
+        }
+        if method == "data.connect" && !attached.contains(session_id) {
+            rejected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            write_server_text(
+                &mut stream,
+                &format!(
+                    r#"{{"type":"response","id":"{id}","error":{{"code":"conflict","message":"not attached"}}}}"#
+                ),
+            );
+            continue;
+        }
+        let body = match method {
+            "session.bootstrap" => {
+                r#"{"attach_all":{"sessions":[{"session_id":"s1","label":"bold-fjord"}]}}"#
+                    .to_string()
+            }
+            "session.attach" => {
+                let shown = if session_id == "s2" {
+                    ("s2", "w2", "b2")
+                } else {
+                    ("s1", "w1", "b1")
+                };
+                format!(
+                    r#"{{"client_id":"client-1","view":{{"session_id":"{}","label":"{}","active_window_id":"{}","windows":[{{"window_id":"{}","label":"tab","focused_block_id":"{}","layers":[{{"layout":{{"block_id":"{}"}},"blocks":[{{"block_id":"{}","creator_name":"com.superlogical.terminal"}}]}}]}}]}}}}"#,
+                    shown.0, shown.0, shown.1, shown.1, shown.2, shown.2, shown.2
+                )
+            }
+            "session.create" => {
+                r#"{"session_id":"s2","initial_windows":[{"window_id":"w2","block_ids":["b2"]}]}"#
+                    .to_string()
+            }
+            "data.connect" => {
+                let block = value
+                    .pointer("/payload/block_id")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("");
+                let ticket = if block == "b2" { [3u8; 16] } else { [1u8; 16] };
                 let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
                 format!(r#"{{"ticket":"{encoded}"}}"#)
             }

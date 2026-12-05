@@ -165,6 +165,11 @@ fn run_once(
             block_id: next_block,
         } = follow
         {
+            // session.create does not attach. data.connect fails with conflict until
+            // this connection has called session.attach for that session.
+            if next_session != session_id {
+                control.call("session.attach", json!({ "session_id": next_session }))?;
+            }
             session_id = next_session;
             block_id = next_block;
             let opened = open_data(&mut control, config, model, &session_id, &block_id)?;
