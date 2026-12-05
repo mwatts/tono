@@ -8,19 +8,23 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::drive::{self, ClientEvent};
 use crate::keymap::KeyPress;
+use crate::kitty::InlineImage;
 use crate::model::UiModel;
-use crate::theme::{self, hex_rgb};
+use crate::mouse::{self, MouseButton, MouseModes};
+use crate::terminal::{Ink, Terminal};
+use crate::theme::{self, hex_rgb, Palette};
 
 const BUILTIN_FONT: &[u8] =
     include_bytes!("../../tono/composeResources/font/jetbrains_mono_regular.ttf");
 
-pub fn run(model: Arc<Mutex<UiModel>>, keys: Sender<KeyPress>) -> Result<(), String> {
+pub fn run(model: Arc<Mutex<UiModel>>, keys: Sender<ClientEvent>) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|error| error.to_string())?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(32),
@@ -35,6 +39,7 @@ pub fn run(model: Arc<Mutex<UiModel>>, keys: Sender<KeyPress>) -> Result<(), Str
         font: load_font(),
         font_name: String::new(),
         failed: None,
+        cursor: (0.0, 0.0),
     };
     event_loop
         .run_app(&mut app)
@@ -47,7 +52,7 @@ pub fn run(model: Arc<Mutex<UiModel>>, keys: Sender<KeyPress>) -> Result<(), Str
 
 struct App {
     model: Arc<Mutex<UiModel>>,
-    keys: Sender<KeyPress>,
+    keys: Sender<ClientEvent>,
     window: Option<Rc<Window>>,
     context: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -55,6 +60,7 @@ struct App {
     font: fontdue::Font,
     font_name: String,
     failed: Option<String>,
+    cursor: (f64, f64),
 }
 
 impl ApplicationHandler for App {
@@ -105,7 +111,43 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if let Some(press) = key_press(&event, self.modifiers) {
-                    let _ = self.keys.send(press);
+                    let _ = self.keys.send(ClientEvent::Key(press));
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                self.send_pointer(PointerKind::Move);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(button) = winit_button(button) else {
+                    return;
+                };
+                let kind = if state == ElementState::Pressed {
+                    PointerKind::Down(button)
+                } else {
+                    PointerKind::Up(button)
+                };
+                self.send_pointer(kind);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let up = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y > 0.0,
+                    MouseScrollDelta::PixelDelta(offset) => offset.y > 0.0,
+                };
+                self.send_pointer(if up {
+                    PointerKind::WheelUp
+                } else {
+                    PointerKind::WheelDown
+                });
+            }
+            WindowEvent::Focused(focused) => {
+                if let Ok(mut model) = self.model.lock() {
+                    model.window_focused = focused;
+                    if let Some(block) = model.workspace.focused_block_id() {
+                        drive::prepare_feed(&mut model, &block);
+                    } else {
+                        model.terminal.set_focus(true, focused);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -283,48 +325,43 @@ impl App {
             }
         }
         let mut row = 8i32;
-        for line in frame.terminal.lines().take(40) {
-            draw_text(
-                &mut buffer,
-                width,
-                height,
-                &self.font,
-                16.0,
-                sidebar + 12,
-                row,
-                line,
-                frame.foreground,
-            );
+        for line in frame.rows.iter().take(40) {
+            let mut column = sidebar + 12;
+            for glyph in line {
+                if glyph.bg != frame.background {
+                    fill_rect(&mut buffer, width, height, column, row, 9, 20, glyph.bg);
+                }
+                if glyph.ch != ' ' {
+                    draw_text(
+                        &mut buffer,
+                        width,
+                        height,
+                        &self.font,
+                        16.0,
+                        column,
+                        row,
+                        &glyph.ch.to_string(),
+                        glyph.fg,
+                    );
+                }
+                column += 9;
+            }
             row += 20;
         }
-        if frame.images > 0 {
-            fill_rect(
+        for image in &frame.images {
+            blit_rgba(
                 &mut buffer,
                 width,
                 height,
                 sidebar + 12,
                 row + 8,
-                48,
-                48,
-                frame.accent,
+                &image.rgba,
+                image.width,
+                image.height,
             );
-            draw_text(
-                &mut buffer,
-                width,
-                height,
-                &self.font,
-                12.0,
-                sidebar + 68,
-                row + 24,
-                &format!(
-                    "{} inline image{}",
-                    frame.images,
-                    if frame.images == 1 { "" } else { "s" }
-                ),
-                frame.accent,
-            );
+            row += image.height.min(160) as i32 + 8;
         }
-        if let Some(query) = &frame.palette {
+        if let Some(palette) = &frame.palette {
             fill_rect(
                 &mut buffer,
                 width,
@@ -354,9 +391,29 @@ impl App {
                 16.0,
                 sidebar + 52,
                 92,
-                query,
+                &palette.query,
                 frame.foreground,
             );
+            let mut entry_y = 120i32;
+            for (index, entry) in palette.entries.iter().take(12).enumerate() {
+                let color = if index == palette.selected {
+                    frame.accent
+                } else {
+                    frame.foreground
+                };
+                draw_text(
+                    &mut buffer,
+                    width,
+                    height,
+                    &self.font,
+                    15.0,
+                    sidebar + 52,
+                    entry_y,
+                    entry,
+                    color,
+                );
+                entry_y += 20;
+            }
         }
         let status = frame.lines.last().map(String::as_str).unwrap_or("");
         draw_text(
@@ -387,21 +444,28 @@ impl App {
 }
 
 fn frame_from(model: &UiModel) -> Frame {
+    let palette = model.workspace.palette.map(|_| PaletteView {
+        query: model.workspace.palette_query.clone(),
+        entries: palette_lines(model),
+        selected: model.workspace.palette_index,
+    });
     Frame {
         background: hex_rgb(&model.palette.background),
         foreground: hex_rgb(&model.palette.foreground),
         accent: hex_rgb(&model.palette.accent),
         sidebar: model.workspace.sidebar,
         lines: chrome_lines(model),
-        terminal: model.terminal.text(),
-        images: model.terminal.images().len(),
-        palette: model
-            .workspace
-            .palette
-            .is_some()
-            .then(|| model.workspace.palette_query.clone()),
+        rows: paint_cells(&model.terminal, &model.palette),
+        images: model.terminal.images().to_vec(),
+        palette,
         title: window_title(model),
     }
+}
+
+struct PaletteView {
+    query: String,
+    entries: Vec<String>,
+    selected: usize,
 }
 
 struct Frame {
@@ -410,9 +474,9 @@ struct Frame {
     accent: u32,
     sidebar: bool,
     lines: Vec<String>,
-    terminal: String,
-    images: usize,
-    palette: Option<String>,
+    rows: Vec<Vec<Glyph>>,
+    images: Vec<InlineImage>,
+    palette: Option<PaletteView>,
     title: String,
 }
 
@@ -481,6 +545,153 @@ fn window_title(model: &UiModel) -> String {
             )
         }
         None => "Tono".to_string(),
+    }
+}
+
+/// What the pointer did. The window turns this into a mouse report when tracking is on.
+#[derive(Clone, Copy, Debug)]
+pub enum PointerKind {
+    Move,
+    Down(MouseButton),
+    Up(MouseButton),
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glyph {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+}
+
+/// The command list the palette panel draws. Empty when the palette is closed.
+pub fn palette_lines(model: &UiModel) -> Vec<String> {
+    if model.workspace.palette.is_none() {
+        return Vec::new();
+    }
+    model.workspace.palette_entries(&model.keymap)
+}
+
+/// One cell of the terminal, with ANSI colors taken from the palette at draw time.
+pub fn paint_cells(terminal: &Terminal, palette: &Palette) -> Vec<Vec<Glyph>> {
+    let (cols, rows, cells) = terminal.grid();
+    let mut painted = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let start = row * cols;
+        let mut line = Vec::with_capacity(cols);
+        for cell in &cells[start..start + cols] {
+            line.push(Glyph {
+                ch: cell.ch,
+                fg: resolve_ink(cell.fg, palette, true),
+                bg: resolve_ink(cell.bg, palette, false),
+            });
+        }
+        painted.push(line);
+    }
+    painted
+}
+
+pub fn resolve_ink(ink: Ink, palette: &Palette, foreground: bool) -> u32 {
+    match ink {
+        Ink::Default => hex_rgb(if foreground {
+            &palette.foreground
+        } else {
+            &palette.background
+        }),
+        Ink::Ansi(index) => hex_rgb(&palette.ansi[index as usize % 16]),
+        Ink::Rgb(rgb) => rgb,
+    }
+}
+
+/// Encode a pointer event. Nothing is returned until the program enables tracking.
+pub fn pointer_report(
+    modes: &MouseModes,
+    kind: PointerKind,
+    column: u16,
+    row: u16,
+) -> Option<Vec<u8>> {
+    let (button, pressed) = match kind {
+        PointerKind::Move => (MouseButton::Motion, true),
+        PointerKind::Down(button) => (button, true),
+        PointerKind::Up(_) => (MouseButton::Release, false),
+        PointerKind::WheelUp => (MouseButton::WheelUp, true),
+        PointerKind::WheelDown => (MouseButton::WheelDown, true),
+    };
+    mouse::mouse_report(modes, button, column, row, pressed)
+}
+
+/// Map a window pixel to a 1-based terminal cell. `origin` is the top-left of the grid.
+pub fn cell_of(x: f64, y: f64, origin_x: f64, origin_y: f64) -> (u16, u16) {
+    let column = ((x - origin_x) / 9.0).floor().max(0.0) as u16;
+    let row = ((y - origin_y) / 20.0).floor().max(0.0) as u16;
+    (column.min(499) + 1, row.min(499) + 1)
+}
+
+/// Copy decoded RGBA into the window buffer. A zero alpha pixel is left alone.
+pub fn blit_rgba(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+) {
+    let img_w = img_w as usize;
+    let img_h = img_h as usize;
+    if img_w == 0 || img_h == 0 || width == 0 || height == 0 {
+        return;
+    }
+    for row in 0..img_h {
+        for col in 0..img_w {
+            let pixel = (row * img_w + col) * 4;
+            if pixel + 3 >= rgba.len() {
+                return;
+            }
+            if rgba[pixel + 3] == 0 {
+                continue;
+            }
+            let px = x + col as i32;
+            let py = y + row as i32;
+            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                continue;
+            }
+            let index = py as usize * width + px as usize;
+            if index >= buffer.len() {
+                continue;
+            }
+            let red = rgba[pixel] as u32;
+            let green = rgba[pixel + 1] as u32;
+            let blue = rgba[pixel + 2] as u32;
+            buffer[index] = (red << 16) | (green << 8) | blue;
+        }
+    }
+}
+
+impl App {
+    fn send_pointer(&mut self, kind: PointerKind) {
+        let (modes, sidebar) = {
+            let Ok(model) = self.model.lock() else {
+                return;
+            };
+            (model.terminal.mouse.clone(), model.workspace.sidebar)
+        };
+        let origin_x = if sidebar { 292.0 } else { 12.0 };
+        let (column, row) = cell_of(self.cursor.0, self.cursor.1, origin_x, 8.0);
+        if let Some(bytes) = pointer_report(&modes, kind, column, row) {
+            let _ = self.keys.send(ClientEvent::Write(bytes));
+        }
+    }
+}
+
+fn winit_button(button: WinitButton) -> Option<MouseButton> {
+    match button {
+        WinitButton::Left => Some(MouseButton::Left),
+        WinitButton::Middle => Some(MouseButton::Middle),
+        WinitButton::Right => Some(MouseButton::Right),
+        _ => None,
     }
 }
 

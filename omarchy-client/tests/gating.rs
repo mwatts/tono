@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use tono_omarchy::activity::{self, Activity};
 use tono_omarchy::clipboard::{ClipboardGate, CopyOutcome, MAX_COPY_BYTES};
-use tono_omarchy::drive;
+use tono_omarchy::drive::{self, ClientEvent};
 use tono_omarchy::keymap::{self, Keymap, Route};
 use tono_omarchy::kitty::{ImageOutcome, KittyImages};
 use tono_omarchy::mouse::{self, MouseButton, MouseModes};
 use tono_omarchy::stream::{self, Piece};
 use tono_omarchy::terminal::Terminal;
 use tono_omarchy::theme::{self, ThemeWatch};
-use tono_omarchy::workspace::{self, CloseDecision, PaletteKind, Workspace};
+use tono_omarchy::ui::{self, PointerKind};
+use tono_omarchy::workspace::{self, CloseDecision, PaletteEffect, PaletteKind, Workspace};
 use tono_omarchy::{route, KeyPress as Press};
 
 #[test]
@@ -727,6 +728,283 @@ fn server_path_and_state_dir_stay_out_of_the_tono_directories() {
 }
 
 #[test]
+fn rex_apc_after_the_snapshot_is_not_painted() {
+    let nonce = 6_878_677_615_623_248_233u64;
+    let json = r#"{"type":"resize","columns":80,"rows":24}"#;
+    let mut tail = Vec::new();
+    tail.extend_from_slice(b"\x1b_rex1;");
+    tail.extend_from_slice(nonce.to_string().as_bytes());
+    tail.push(b';');
+    tail.extend_from_slice(json.as_bytes());
+    tail.extend_from_slice(b"\x1b\\VISIBLE");
+    let bytes = snapshot_with_cells(16, 3, "PRIOR_CELL", 1, &tail);
+    assert!(
+        bytes.windows(4).any(|window| window == b"rex1"),
+        "the fixture must carry the rex1 record the server writes after the snapshot"
+    );
+    let mut scanner = stream::StreamScanner::new(nonce);
+    let visible = stream::prepare_restore(&mut scanner, &bytes).unwrap();
+    let mut terminal = Terminal::blank(80, 24);
+    terminal.feed(b"stale-grid");
+    terminal.restore_stream(&visible).unwrap();
+    let text = terminal.text();
+    assert!(text.contains("PRIOR_CELL"), "{text:?}");
+    assert!(text.contains("VISIBLE"), "{text:?}");
+    assert!(!text.contains("rex1"), "{text:?}");
+    assert!(!text.contains("resize"), "{text:?}");
+    assert!(!text.contains("stale-grid"), "{text:?}");
+}
+
+#[test]
+fn pointer_button_and_wheel_are_reported_only_when_tracking_is_on() {
+    let mut terminal = Terminal::blank(80, 24);
+    assert!(
+        ui::pointer_report(&terminal.mouse, PointerKind::Down(MouseButton::Left), 2, 3).is_none()
+    );
+    assert!(ui::pointer_report(&terminal.mouse, PointerKind::WheelUp, 2, 3).is_none());
+    terminal.feed(b"\x1b[?1000h\x1b[?1006h");
+    let click = ui::pointer_report(&terminal.mouse, PointerKind::Down(MouseButton::Left), 2, 3)
+        .expect("a click is reported once tracking is on");
+    assert_eq!(click, b"\x1b[<0;2;3M");
+    let wheel = ui::pointer_report(&terminal.mouse, PointerKind::WheelUp, 4, 5)
+        .expect("a wheel event is reported once tracking is on");
+    assert_eq!(wheel, b"\x1b[<64;4;5M");
+    assert!(
+        ui::pointer_report(&terminal.mouse, PointerKind::Move, 4, 5).is_none(),
+        "motion stays quiet until the program asks for it"
+    );
+    assert_eq!(ui::cell_of(292.0, 8.0, 292.0, 8.0), (1, 1));
+    assert_eq!(ui::cell_of(292.0 + 9.0, 8.0 + 20.0, 292.0, 8.0), (2, 2));
+}
+
+#[test]
+fn inline_image_pixels_are_blitted_and_transparent_pixels_are_skipped() {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+    }
+    let payload = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let mut terminal = Terminal::blank(8, 2);
+    let sequence = format!("\u{1b}_Ga=T,f=100,t=d;{payload}\u{1b}\\");
+    terminal.feed(sequence.as_bytes());
+    let image = terminal
+        .images()
+        .first()
+        .expect("the inline image is kept for drawing");
+    let mut buffer = [0u32; 4];
+    ui::blit_rgba(
+        &mut buffer,
+        2,
+        2,
+        0,
+        0,
+        &image.rgba,
+        image.width,
+        image.height,
+    );
+    assert_eq!(buffer[0], (1 << 16) | (2 << 8) | 3);
+    ui::blit_rgba(&mut buffer, 2, 2, 1, 0, &[9, 9, 9, 0], 1, 1);
+    assert_eq!(buffer[1], 0, "a transparent pixel is not painted");
+}
+
+#[test]
+fn palette_lists_entries_and_enter_escape_and_backspace_activate_it() {
+    let keymap = Keymap::defaults();
+    let mut workspace = Workspace::new("This machine");
+    workspace.new_session();
+    workspace.apply("palette", None);
+    let mut model = tono_omarchy::model::UiModel::new();
+    model.workspace = workspace.clone();
+    model.keymap = keymap.clone();
+    let listed = ui::palette_lines(&model);
+    assert!(listed.iter().any(|entry| entry.starts_with("command ")));
+    assert!(listed.iter().any(|entry| entry.starts_with("session ")));
+    assert!(listed.iter().any(|entry| entry.starts_with("tab ")));
+    assert!(listed.iter().any(|entry| entry.starts_with("machine ")));
+
+    for ch in "new_tab".chars() {
+        let name = ch.to_string();
+        let effect =
+            workspace.palette_input(&Press::new(&name, &name, false, false, false), &keymap);
+        assert!(matches!(effect, PaletteEffect::Consumed));
+    }
+    let filtered = workspace.palette_entries(&keymap);
+    assert!(
+        filtered
+            .iter()
+            .all(|entry| entry.to_lowercase().contains("new_tab")),
+        "{filtered:?}"
+    );
+    assert!(filtered.iter().any(|entry| entry == "command new_tab"));
+    match workspace.palette_input(&Press::new("enter", "", false, false, false), &keymap) {
+        PaletteEffect::Run(action, _) => assert_eq!(action, "new_tab"),
+        other => panic!("enter did not run the highlighted command: {other:?}"),
+    }
+    assert!(workspace.palette.is_none(), "enter closes the palette");
+
+    workspace.apply("palette", None);
+    workspace.palette_input(&Press::new("z", "z", false, false, false), &keymap);
+    assert_eq!(workspace.palette_query, "z");
+    workspace.palette_input(&Press::new("backspace", "", false, false, false), &keymap);
+    assert!(workspace.palette_query.is_empty());
+    workspace.palette_input(&Press::new("escape", "", false, false, false), &keymap);
+    assert!(workspace.palette.is_none(), "escape closes the palette");
+
+    workspace.apply("palette", None);
+    for ch in "tab-1".chars() {
+        let name = ch.to_string();
+        workspace.palette_input(&Press::new(&name, &name, false, false, false), &keymap);
+    }
+    match workspace.palette_input(&Press::new("enter", "", false, false, false), &keymap) {
+        PaletteEffect::Show {
+            session_id,
+            window_id,
+            block_id,
+        } => {
+            assert_eq!(session_id, "session-local-1");
+            assert_eq!(window_id, "tab-1-1");
+            assert_eq!(block_id, "pane-1");
+        }
+        other => panic!("enter did not open the filtered tab: {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_window_attaches_its_own_snapshot_and_focus_returns() {
+    let dir = temp_dir("switch");
+    let path = dir.join("rex.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let accept_hellos = std::sync::Arc::clone(&hellos);
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let hellos = std::sync::Arc::clone(&accept_hellos);
+            std::thread::spawn(move || serve_switch(stream, &hellos));
+        }
+    });
+
+    let (key_tx, key_rx) = std::sync::mpsc::channel();
+    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let drive_model = std::sync::Arc::clone(&model);
+    let server = path.clone();
+    let state_dir = dir.join("state");
+    let worker = std::thread::spawn(move || {
+        drive::drive(
+            drive::DriveConfig {
+                server,
+                type_text: None,
+                state_dir,
+            },
+            drive_model,
+            key_rx,
+        );
+    });
+
+    assert!(
+        wait_for_text(&model, "FIRST_CELL", Duration::from_secs(12)),
+        "the first block's snapshot should be showing, got {:?}",
+        model.lock().unwrap().terminal.text()
+    );
+    key_tx
+        .send(ClientEvent::Key(Press::new("t", "", true, false, true)))
+        .unwrap();
+    assert!(
+        wait_for_text(&model, "SECOND_CELL", Duration::from_secs(12)),
+        "a new window must show that block's snapshot, got {:?}",
+        model.lock().unwrap().terminal.text()
+    );
+    assert!(
+        !model.lock().unwrap().terminal.text().contains("FIRST_CELL"),
+        "the new block replaces the previous grid"
+    );
+    key_tx
+        .send(ClientEvent::Key(Press::new("tab", "", true, false, true)))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    while std::time::Instant::now() < deadline {
+        let text = model.lock().unwrap().terminal.text();
+        if text.contains("FIRST_CELL") && !text.contains("SECOND_CELL") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let text = model.lock().unwrap().terminal.text();
+    assert!(
+        text.contains("FIRST_CELL") && !text.contains("SECOND_CELL"),
+        "focusing the first tab reloads that block, got {text:?}"
+    );
+    drop(key_tx);
+    let _ = worker.join();
+    let recorded = hellos.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 3,
+        "each block open sends its own HELLO, saw {}",
+        recorded.len()
+    );
+    let first = stream::hello_frame(&[1u8; 16]);
+    let second = stream::hello_frame(&[2u8; 16]);
+    assert!(recorded.iter().any(|hello| hello == &first));
+    assert!(recorded.iter().any(|hello| hello == &second));
+    for hello in &recorded {
+        assert_eq!(hello[0], stream::HELLO);
+        assert_ne!(hello[0], stream::RESUME);
+        assert_eq!(hello.len(), 17);
+    }
+}
+
+#[test]
+fn prepare_feed_requests_one_notification_and_one_sound_only_when_unfocused() {
+    let mut model = tono_omarchy::model::UiModel::new();
+    model.workspace.new_session();
+    let block = model.workspace.focused_block_id().unwrap();
+    model.window_focused = false;
+    drive::prepare_feed(&mut model, &block);
+    let waiting = model.terminal.feed(b"\x1b]7501;state=blocked\x07");
+    assert!(waiting.attention.requests_one_of_each());
+    assert!(waiting.attention.notification.is_some());
+    assert!(waiting.attention.sound.is_some());
+
+    model.window_focused = true;
+    drive::prepare_feed(&mut model, &block);
+    let failed = model.terminal.feed(b"\x1b]7501;state=error\x07");
+    assert!(!failed.attention.requests_one_of_each());
+    assert!(failed.attention.notification.is_none());
+    assert!(failed.attention.sound.is_none());
+
+    drive::prepare_feed(&mut model, "other-block");
+    let finished = model.terminal.feed(b"\x1b]7501;state=done\x07");
+    assert!(finished.attention.requests_one_of_each());
+}
+
+#[test]
+fn ansi_colors_follow_the_palette_at_draw_time() {
+    let mut terminal = Terminal::blank(8, 2);
+    terminal.feed(b"\x1b[31mR\x1b[44mB");
+    let mut palette = theme::fallback_palette();
+    palette.ansi[1] = "#ff0000".into();
+    palette.ansi[4] = "#0000ff".into();
+    let rows = ui::paint_cells(&terminal, &palette);
+    assert_eq!(rows[0][0].ch, 'R');
+    assert_eq!(rows[0][0].fg, 0x00ff_0000);
+    assert_eq!(rows[0][1].ch, 'B');
+    assert_eq!(rows[0][1].bg, 0x0000_00ff);
+    palette.ansi[1] = "#00ff00".into();
+    let restyled = ui::paint_cells(&terminal, &palette);
+    assert_eq!(restyled[0][0].ch, 'R');
+    assert_eq!(
+        restyled[0][0].fg, 0x0000_ff00,
+        "a theme change restyles an existing cell without another feed"
+    );
+}
+
+#[test]
 fn rex_apc_with_the_wrong_nonce_stays_program_output() {
     let mut scanner = stream::StreamScanner::new(9);
     let bytes = b"\x1b_rex1;4;{\"type\":\"resize\"}\x1b\\hi";
@@ -846,6 +1124,126 @@ fn expand_ellipsis(piece: &str) -> Option<Vec<String>> {
             .map(|number| format!("{prefix}+{number}"))
             .collect(),
     )
+}
+
+fn wait_for_text(
+    model: &std::sync::Mutex<tono_omarchy::model::UiModel>,
+    needle: &str,
+    budget: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        if model.lock().unwrap().terminal.text().contains(needle) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    false
+}
+
+fn serve_switch(mut stream: UnixStream, hellos: &std::sync::Mutex<Vec<Vec<u8>>>) {
+    let header = read_http_text(&mut stream);
+    let data = header.contains("GET /api/data");
+    let protocol = if data {
+        "rex.data.terminal.v1"
+    } else {
+        "rex.control.v1"
+    };
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+    );
+    if stream.write_all(response.as_bytes()).is_err() {
+        return;
+    }
+    if data {
+        let Some((opcode, hello)) = read_client_frame(&mut stream) else {
+            return;
+        };
+        if opcode != 0x2 || hello.first() != Some(&stream::HELLO) {
+            return;
+        }
+        hellos.lock().unwrap().push(hello.clone());
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = stream::WELCOME;
+        welcome[24] = 9;
+        write_server_binary(&mut stream, &welcome);
+        let line = if hello.get(1) == Some(&2) {
+            "SECOND_CELL"
+        } else {
+            "FIRST_CELL"
+        };
+        write_server_binary(&mut stream, &snapshot_with_cells(16, 3, line, 1, b""));
+        while read_client_frame(&mut stream).is_some() {}
+        return;
+    }
+    loop {
+        let Some((opcode, payload)) = read_client_frame(&mut stream) else {
+            break;
+        };
+        if opcode == 0x8 {
+            break;
+        }
+        if opcode == 0x9 {
+            write_server_frame(&mut stream, 0xA, &payload);
+            continue;
+        }
+        if opcode != 0x1 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let kind = value
+            .get("type")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        if kind == "hello" {
+            write_server_text(
+                &mut stream,
+                r#"{"type":"welcome","protocol":"rex.control.v1","client":{"id":"client-1","reconnect_token":"token-1"},"api_revision":37}"#,
+            );
+            continue;
+        }
+        if kind != "request" {
+            continue;
+        }
+        let id = value
+            .get("id")
+            .and_then(|item| item.as_str())
+            .unwrap_or("0");
+        let method = value
+            .get("method")
+            .and_then(|item| item.as_str())
+            .unwrap_or("");
+        let body = match method {
+            "session.bootstrap" => {
+                r#"{"attach_all":{"sessions":[{"session_id":"s1","label":"bold-fjord"}]}}"#
+                    .to_string()
+            }
+            "session.attach" => {
+                r#"{"view":{"session_id":"s1","label":"bold-fjord","active_window_id":"w1","windows":[{"window_id":"w1","label":"tab","focused_block_id":"b1","layers":[{"layout":{"block_id":"b1"},"blocks":[{"block_id":"b1","creator_name":"com.superlogical.terminal"}]}]}]}}"#.to_string()
+            }
+            "session.new_window" => r#"{"window_id":"w2","block_ids":["b2"]}"#.to_string(),
+            "data.connect" => {
+                let block = value
+                    .pointer("/payload/block_id")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("");
+                let ticket = if block == "b2" {
+                    [2u8; 16]
+                } else {
+                    [1u8; 16]
+                };
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
+                format!(r#"{{"ticket":"{encoded}"}}"#)
+            }
+            _ => "{}".to_string(),
+        };
+        write_server_text(
+            &mut stream,
+            &format!(r#"{{"type":"response","id":"{id}","payload":{body}}}"#),
+        );
+    }
 }
 
 fn temp_dir(name: &str) -> PathBuf {

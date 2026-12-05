@@ -308,6 +308,22 @@ fn read_counted(payload: &[u8], position: usize) -> Result<(usize, usize), Strin
     Ok((position + 4, length))
 }
 
+/// Snapshot bytes plus the program output that follows them.
+/// Rex APC messages (`ESC _ rex1;… ST`) are removed. The scanner keeps any partial message
+/// for the next chunk.
+pub fn prepare_restore(scanner: &mut StreamScanner, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(length) = snapshot_len(raw)? else {
+        return Err("the snapshot is incomplete".into());
+    };
+    let mut visible = raw[..length].to_vec();
+    for piece in scanner.feed(&raw[length..]) {
+        if let Piece::Output(bytes) = piece {
+            visible.extend(bytes);
+        }
+    }
+    Ok(visible)
+}
+
 /// Length of the complete Ghostty snapshot at the start of `buf`.
 /// `Ok(None)` while more bytes are needed. An error when the bytes are not a snapshot.
 pub fn snapshot_len(buf: &[u8]) -> Result<Option<usize>, String> {

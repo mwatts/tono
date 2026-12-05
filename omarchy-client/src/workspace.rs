@@ -1,7 +1,7 @@
 //! Machines, sessions, tabs, and panes. The last tab of a session closes the session.
 
 use crate::activity::Activity;
-use crate::keymap::Keymap;
+use crate::keymap::{KeyPress, Keymap};
 
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -10,6 +10,7 @@ pub struct Workspace {
     pub sidebar: bool,
     pub palette: Option<PaletteKind>,
     pub palette_query: String,
+    pub palette_index: usize,
     pub font_px: u32,
     pub debug: bool,
     pub activity_only: bool,
@@ -59,6 +60,18 @@ pub enum PendingClose {
     Pane,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteEffect {
+    Ignored,
+    Consumed,
+    Run(String, Option<i32>),
+    Show {
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseDecision {
     Ask,
@@ -78,6 +91,7 @@ impl Workspace {
             sidebar: true,
             palette: None,
             palette_query: String::new(),
+            palette_index: 0,
             font_px: 16,
             debug: false,
             activity_only: false,
@@ -92,6 +106,139 @@ impl Workspace {
 
     pub fn machine_mut(&mut self) -> &mut Machine {
         &mut self.machines[self.machine]
+    }
+
+    pub fn focused_block_id(&self) -> Option<String> {
+        let session = self.selected_session()?;
+        let tab = session.tabs.get(session.selected)?;
+        tab.panes.get(tab.focused).map(|pane| pane.id.clone())
+    }
+
+    pub fn focused_window_id(&self) -> Option<String> {
+        let session = self.selected_session()?;
+        session.tabs.get(session.selected).map(|tab| tab.id.clone())
+    }
+
+    pub fn focused_session_id(&self) -> Option<String> {
+        self.selected_session().map(|session| session.id.clone())
+    }
+
+    /// Keys while the palette is open. Enter runs the highlighted entry.
+    pub fn palette_input(&mut self, key: &KeyPress, keymap: &Keymap) -> PaletteEffect {
+        if self.palette.is_none() {
+            return PaletteEffect::Ignored;
+        }
+        match key.key.as_str() {
+            "escape" => {
+                self.close_palette();
+                PaletteEffect::Consumed
+            }
+            "backspace" => {
+                self.palette_query.pop();
+                self.palette_index = 0;
+                PaletteEffect::Consumed
+            }
+            "up" => {
+                self.palette_index = self.palette_index.saturating_sub(1);
+                PaletteEffect::Consumed
+            }
+            "down" => {
+                let count = self.palette_entries(keymap).len();
+                if count > 0 {
+                    self.palette_index = (self.palette_index + 1).min(count - 1);
+                }
+                PaletteEffect::Consumed
+            }
+            "enter" => self.activate_palette(keymap),
+            _ if key.key.chars().count() == 1 && !key.ctrl && !key.alt => {
+                self.palette_query.push_str(&key.text);
+                self.palette_index = 0;
+                PaletteEffect::Consumed
+            }
+            _ => PaletteEffect::Consumed,
+        }
+    }
+
+    fn close_palette(&mut self) {
+        self.palette = None;
+        self.palette_query.clear();
+        self.palette_index = 0;
+    }
+
+    fn activate_palette(&mut self, keymap: &Keymap) -> PaletteEffect {
+        let entries = self.palette_entries(keymap);
+        let Some(entry) = entries.get(self.palette_index).cloned() else {
+            self.close_palette();
+            return PaletteEffect::Consumed;
+        };
+        self.close_palette();
+        if let Some(action) = entry.strip_prefix("command ") {
+            let arg = keymap
+                .bindings()
+                .find(|binding| binding.action == action)
+                .and_then(|binding| binding.arg);
+            return PaletteEffect::Run(action.to_string(), arg);
+        }
+        if let Some(label) = entry.strip_prefix("session ") {
+            self.select_session_label(label);
+            return self.show_focused();
+        }
+        if let Some(label) = entry.strip_prefix("tab ") {
+            self.select_tab_label(label);
+            return self.show_focused();
+        }
+        if let Some(label) = entry.strip_prefix("machine ") {
+            if let Some(index) = self
+                .machines
+                .iter()
+                .position(|machine| machine.label == label)
+            {
+                self.machine = index;
+            }
+            return self.show_focused();
+        }
+        PaletteEffect::Consumed
+    }
+
+    fn show_focused(&self) -> PaletteEffect {
+        match (
+            self.focused_session_id(),
+            self.focused_window_id(),
+            self.focused_block_id(),
+        ) {
+            (Some(session_id), Some(window_id), Some(block_id)) => PaletteEffect::Show {
+                session_id,
+                window_id,
+                block_id,
+            },
+            _ => PaletteEffect::Consumed,
+        }
+    }
+
+    fn select_session_label(&mut self, label: &str) {
+        let Some(index) = self
+            .machine()
+            .sessions
+            .iter()
+            .position(|session| session.label == label)
+        else {
+            return;
+        };
+        self.machine_mut().selected = Some(index);
+    }
+
+    fn select_tab_label(&mut self, label: &str) {
+        let Some(session_index) = self.machine().selected else {
+            return;
+        };
+        let Some(tab) = self.machine().sessions[session_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.label == label)
+        else {
+            return;
+        };
+        self.machine_mut().sessions[session_index].selected = tab;
     }
 
     pub fn selected_session(&self) -> Option<&Session> {

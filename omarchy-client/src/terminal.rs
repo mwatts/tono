@@ -7,11 +7,19 @@ use crate::kitty::{ImageOutcome, InlineImage, KittyImages};
 use crate::mouse::{self, MouseModes};
 use crate::stream::{self, snapshot_len};
 
+/// A cell color. Indexed colors stay as palette entries so a theme change restyles them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Default,
+    Ansi(u8),
+    Rgb(u32),
+}
+
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub ch: char,
-    pub fg: u32,
-    pub bg: u32,
+    pub fg: Ink,
+    pub bg: Ink,
 }
 
 #[derive(Clone, Debug)]
@@ -29,8 +37,8 @@ pub struct Terminal {
     cells: Vec<Cell>,
     cursor_x: usize,
     cursor_y: usize,
-    fg: u32,
-    bg: u32,
+    fg: Ink,
+    bg: Ink,
     pub mouse: MouseModes,
     pub activity: Activity,
     records: Vec<StatusRecord>,
@@ -43,6 +51,31 @@ pub struct Terminal {
     osc_carry: Vec<u8>,
 }
 
+fn indexed_color(index: i32) -> Ink {
+    if (0..16).contains(&index) {
+        return Ink::Ansi(index as u8);
+    }
+    if (16..232).contains(&index) {
+        let offset = index - 16;
+        let red = offset / 36;
+        let green = (offset % 36) / 6;
+        let blue = offset % 6;
+        let level = |value: i32| {
+            if value == 0 {
+                0u32
+            } else {
+                (55 + 40 * value) as u32
+            }
+        };
+        return Ink::Rgb((level(red) << 16) | (level(green) << 8) | level(blue));
+    }
+    if (232..256).contains(&index) {
+        let gray = (8 + 10 * (index - 232)) as u32;
+        return Ink::Rgb((gray << 16) | (gray << 8) | gray);
+    }
+    Ink::Default
+}
+
 fn number(body: &str, default: usize) -> usize {
     body.split(|ch: char| !ch.is_ascii_digit())
         .find_map(|part| part.parse().ok())
@@ -51,8 +84,8 @@ fn number(body: &str, default: usize) -> usize {
 
 impl Terminal {
     pub fn blank(cols: usize, rows: usize) -> Self {
-        let bg = 0x121212;
-        let fg = 0xeeeeee;
+        let bg = Ink::Default;
+        let fg = Ink::Default;
         Self {
             cols,
             rows,
@@ -92,6 +125,10 @@ impl Terminal {
         ];
         self.cursor_x = 0;
         self.cursor_y = 0;
+    }
+
+    pub fn grid(&self) -> (usize, usize, &[Cell]) {
+        (self.cols, self.rows, &self.cells)
     }
 
     pub fn text(&self) -> String {
@@ -325,8 +362,58 @@ impl Terminal {
 
     fn sgr(&mut self, body: &str) {
         if body.is_empty() || body == "0" {
-            self.fg = 0xeeeeee;
-            self.bg = 0x121212;
+            self.fg = Ink::Default;
+            self.bg = Ink::Default;
+            return;
+        }
+        let codes: Vec<i32> = body
+            .split(';')
+            .map(|part| part.trim().parse::<i32>().unwrap_or(0))
+            .collect();
+        let mut index = 0;
+        while index < codes.len() {
+            let code = codes[index];
+            match code {
+                0 => {
+                    self.fg = Ink::Default;
+                    self.bg = Ink::Default;
+                }
+                30..=37 => self.fg = Ink::Ansi((code - 30) as u8),
+                40..=47 => self.bg = Ink::Ansi((code - 40) as u8),
+                90..=97 => self.fg = Ink::Ansi((code - 90 + 8) as u8),
+                100..=107 => self.bg = Ink::Ansi((code - 100 + 8) as u8),
+                39 => self.fg = Ink::Default,
+                49 => self.bg = Ink::Default,
+                38 | 48 => {
+                    let background = code == 48;
+                    let mode = codes.get(index + 1).copied().unwrap_or(0);
+                    if mode == 5 {
+                        let color = indexed_color(codes.get(index + 2).copied().unwrap_or(0));
+                        if background {
+                            self.bg = color;
+                        } else {
+                            self.fg = color;
+                        }
+                        index += 3;
+                        continue;
+                    }
+                    if mode == 2 {
+                        let red = codes.get(index + 2).copied().unwrap_or(0).clamp(0, 255) as u32;
+                        let green = codes.get(index + 3).copied().unwrap_or(0).clamp(0, 255) as u32;
+                        let blue = codes.get(index + 4).copied().unwrap_or(0).clamp(0, 255) as u32;
+                        let color = Ink::Rgb((red << 16) | (green << 8) | blue);
+                        if background {
+                            self.bg = color;
+                        } else {
+                            self.fg = color;
+                        }
+                        index += 5;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
         }
     }
 
