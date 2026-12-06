@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Tono
+Name=omarchy-rex
 GenericName=Rex terminal
 Comment=Native Omarchy client for Rex
-Exec=tono-omarchy
+Exec=omarchy-rex
 Icon=tono
 Terminal=false
 Categories=System;TerminalEmulator;

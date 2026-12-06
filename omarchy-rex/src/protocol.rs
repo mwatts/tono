@@ -39,7 +39,7 @@ impl ControlClient {
             "client": {
                 "kind": "app",
                 "platform": "linux",
-                "name": "Tono Omarchy",
+                "name": "omarchy-rex",
                 "version": env!("CARGO_PKG_VERSION"),
             }
         });

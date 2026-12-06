@@ -7,18 +7,18 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tono_omarchy::activity::{self, Activity};
-use tono_omarchy::clipboard::{ClipboardGate, CopyOutcome, MAX_COPY_BYTES};
-use tono_omarchy::drive::{self, ClientEvent};
-use tono_omarchy::keymap::{self, Keymap, Route};
-use tono_omarchy::kitty::{ImageOutcome, KittyImages};
-use tono_omarchy::mouse::{self, MouseButton, MouseModes};
-use tono_omarchy::stream::{self, Piece};
-use tono_omarchy::terminal::Terminal;
-use tono_omarchy::theme::{self, ThemeWatch};
-use tono_omarchy::ui::{self, PointerKind};
-use tono_omarchy::workspace::{self, CloseDecision, PaletteEffect, PaletteKind, Workspace};
-use tono_omarchy::{route, KeyPress as Press};
+use omarchy_rex::activity::{self, Activity};
+use omarchy_rex::clipboard::{ClipboardGate, CopyOutcome, MAX_COPY_BYTES};
+use omarchy_rex::drive::{self, ClientEvent};
+use omarchy_rex::keymap::{self, Keymap, Route};
+use omarchy_rex::kitty::{ImageOutcome, KittyImages};
+use omarchy_rex::mouse::{self, MouseButton, MouseModes};
+use omarchy_rex::stream::{self, Piece};
+use omarchy_rex::terminal::Terminal;
+use omarchy_rex::theme::{self, ThemeWatch};
+use omarchy_rex::ui::{self, PointerKind};
+use omarchy_rex::workspace::{self, CloseDecision, PaletteEffect, PaletteKind, Workspace};
+use omarchy_rex::{route, KeyPress as Press};
 
 #[test]
 fn default_bindings_equal_the_using_tono_shortcut_table() {
@@ -268,7 +268,7 @@ fn control_connection_speaks_hello_and_a_request_from_its_start_state() {
         write_server_text(&mut stream, &response);
         std::thread::sleep(Duration::from_millis(200));
     });
-    let mut client = tono_omarchy::protocol::ControlClient::connect(&path).expect("connect");
+    let mut client = omarchy_rex::protocol::ControlClient::connect(&path).expect("connect");
     let hello = String::from_utf8(hello_rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
     assert!(hello.contains("\"type\":\"hello\""), "{hello}");
     assert!(hello.contains("\"api_revision\":12"), "{hello}");
@@ -282,7 +282,7 @@ fn control_connection_speaks_hello_and_a_request_from_its_start_state() {
             serde_json::json!({ "event_scope": "all", "attach_session_ids": [] }),
         )
         .unwrap();
-    let sessions = tono_omarchy::view::parse_sessions(
+    let sessions = omarchy_rex::view::parse_sessions(
         payload
             .get("attach_all")
             .and_then(|value| value.get("sessions")),
@@ -319,7 +319,7 @@ fn fresh_snapshot_hello_never_resumes_and_the_tail_is_what_is_shown() {
         std::thread::sleep(Duration::from_millis(200));
     });
     let client =
-        tono_omarchy::protocol::DataClient::open_fresh(&path, &ticket).expect("data connect");
+        omarchy_rex::protocol::DataClient::open_fresh(&path, &ticket).expect("data connect");
     assert_eq!(client.nonce, 7);
     let (opcode, hello) = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(opcode, 0x2);
@@ -392,7 +392,7 @@ fn dropped_connection_retries_from_a_fresh_snapshot() {
     });
 
     let (key_tx, key_rx) = std::sync::mpsc::channel();
-    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let model = std::sync::Arc::new(std::sync::Mutex::new(omarchy_rex::model::UiModel::new()));
     let drive_model = std::sync::Arc::clone(&model);
     let server = path.clone();
     let state_dir = dir.join("state");
@@ -723,8 +723,8 @@ fn server_path_and_state_dir_stay_out_of_the_tono_directories() {
     let path = drive::server_path(Some("unix:///tmp/example/rex.sock")).unwrap();
     assert_eq!(path, PathBuf::from("/tmp/example/rex.sock"));
     assert!(drive::server_path(Some("rex.sock")).is_err());
-    assert_eq!(drive::state_dir().file_name().unwrap(), "tono-omarchy");
-    assert_eq!(drive::config_dir().file_name().unwrap(), "tono-omarchy");
+    assert_eq!(drive::state_dir().file_name().unwrap(), "omarchy-rex");
+    assert_eq!(drive::config_dir().file_name().unwrap(), "omarchy-rex");
 }
 
 #[test]
@@ -817,7 +817,7 @@ fn palette_lists_entries_and_enter_escape_and_backspace_activate_it() {
     let mut workspace = Workspace::new("This machine");
     workspace.new_session();
     workspace.apply("palette", None);
-    let mut model = tono_omarchy::model::UiModel::new();
+    let mut model = omarchy_rex::model::UiModel::new();
     model.workspace = workspace.clone();
     model.keymap = keymap.clone();
     let listed = ui::palette_lines(&model);
@@ -891,7 +891,7 @@ fn a_new_window_attaches_its_own_snapshot_and_focus_returns() {
     });
 
     let (key_tx, key_rx) = std::sync::mpsc::channel();
-    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let model = std::sync::Arc::new(std::sync::Mutex::new(omarchy_rex::model::UiModel::new()));
     let drive_model = std::sync::Arc::clone(&model);
     let server = path.clone();
     let state_dir = dir.join("state");
@@ -980,7 +980,7 @@ fn a_new_session_attaches_before_data_connect_and_shows_its_cells() {
     });
 
     let (key_tx, key_rx) = std::sync::mpsc::channel();
-    let model = std::sync::Arc::new(std::sync::Mutex::new(tono_omarchy::model::UiModel::new()));
+    let model = std::sync::Arc::new(std::sync::Mutex::new(omarchy_rex::model::UiModel::new()));
     let drive_model = std::sync::Arc::clone(&model);
     let server = path.clone();
     let state_dir = dir.join("state");
@@ -1035,7 +1035,7 @@ fn a_new_session_attaches_before_data_connect_and_shows_its_cells() {
 
 #[test]
 fn prepare_feed_requests_one_notification_and_one_sound_only_when_unfocused() {
-    let mut model = tono_omarchy::model::UiModel::new();
+    let mut model = omarchy_rex::model::UiModel::new();
     model.workspace.new_session();
     let block = model.workspace.focused_block_id().unwrap();
     model.window_focused = false;
@@ -1120,7 +1120,7 @@ fn chords_from_shortcut_table(markdown: &str) -> BTreeSet<String> {
             continue;
         }
         for chord in expand_keys_cell(keys) {
-            chords.insert(tono_omarchy::normalize_chord(&chord));
+            chords.insert(omarchy_rex::normalize_chord(&chord));
         }
     }
     chords
@@ -1201,7 +1201,7 @@ fn expand_ellipsis(piece: &str) -> Option<Vec<String>> {
 }
 
 fn wait_for_text(
-    model: &std::sync::Mutex<tono_omarchy::model::UiModel>,
+    model: &std::sync::Mutex<omarchy_rex::model::UiModel>,
     needle: &str,
     budget: Duration,
 ) -> bool {
@@ -1457,7 +1457,7 @@ fn serve_new_session(
 
 fn temp_dir(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "tono-omarchy-{name}-{}-{}",
+        "omarchy-rex-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

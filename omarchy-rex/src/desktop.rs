@@ -9,7 +9,7 @@ use crate::activity::Attention;
 pub fn present(attention: &Attention) {
     if let Some(alert) = &attention.notification {
         let _ = Command::new("notify-send")
-            .args(["--app-name", "Tono", &alert.title, &alert.body])
+            .args(["--app-name", "omarchy-rex", &alert.title, &alert.body])
             .status();
     }
     if let Some(sound) = &attention.sound {

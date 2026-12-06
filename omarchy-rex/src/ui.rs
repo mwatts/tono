@@ -69,7 +69,7 @@ impl ApplicationHandler for App {
             return;
         }
         let mut attributes = Window::default_attributes()
-            .with_title("Tono")
+            .with_title("omarchy-rex")
             .with_inner_size(LogicalSize::new(1100.0, 720.0));
         attributes = wayland_name(attributes);
         let window = match event_loop.create_window(attributes) {
@@ -96,7 +96,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        eprintln!("tono-omarchy: window open");
+        eprintln!("omarchy-rex: window open");
         self.window = Some(window);
         self.context = Some(context);
         self.surface = Some(surface);
@@ -167,7 +167,7 @@ impl ApplicationHandler for App {
 
 fn wayland_name(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     use winit::platform::wayland::WindowAttributesExtWayland;
-    attributes.with_name("tono-omarchy", "Tono")
+    attributes.with_name("omarchy-rex", "omarchy-rex")
 }
 
 fn load_font() -> fontdue::Font {
@@ -544,7 +544,7 @@ fn window_title(model: &UiModel) -> String {
                 model.workspace.machine().label
             )
         }
-        None => "Tono".to_string(),
+        None => "omarchy-rex".to_string(),
     }
 }
 

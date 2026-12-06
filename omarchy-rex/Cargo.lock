@@ -1027,6 +1027,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "omarchy-rex"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "fontdue",
+ "png",
+ "serde_json",
+ "softbuffer",
+ "winit",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1504,19 +1517,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
-]
-
-[[package]]
-name = "tono-omarchy"
-version = "0.1.0"
-dependencies = [
- "base64",
- "flate2",
- "fontdue",
- "png",
- "serde_json",
- "softbuffer",
- "winit",
 ]
 
 [[package]]

@@ -4,3 +4,15 @@
 task = "3.53.1"                   # runs the tasks: `task` lists them
 java = "temurin-25.0.5+8.0.LTS"   # runs the packaged server jar, and jextract
 zig = "0.17.1"                    # builds libghostty-vt (see native/)
+
+[tasks."omarchy-rex:build"]
+description = "Build the omarchy-rex Wayland client"
+run = "omarchy-rex/packaging/cargo.sh build --offline --bin omarchy-rex"
+
+[tasks."omarchy-rex:test"]
+description = "Test the omarchy-rex client"
+run = "omarchy-rex/packaging/cargo.sh test --offline"
+
+[tasks.omarchy-rex]
+description = "Open omarchy-rex against the Rex server already running on this machine"
+run = "omarchy-rex/packaging/run.sh"

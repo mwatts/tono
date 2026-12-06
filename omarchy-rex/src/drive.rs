@@ -38,7 +38,7 @@ pub fn drive(config: DriveConfig, model: Arc<Mutex<UiModel>>, keys: Receiver<Cli
             Ok(()) => return,
             Err(error) => {
                 eprintln!(
-                    "tono-omarchy: connection dropped: {error}. reloading from a fresh snapshot"
+                    "omarchy-rex: connection dropped: {error}. reloading from a fresh snapshot"
                 );
                 if let Ok(mut model) = model.lock() {
                     model.connected = false;
@@ -134,7 +134,7 @@ fn run_once(
             config.server.display(),
             control.client_id
         );
-        eprintln!("tono-omarchy: {line}");
+        eprintln!("omarchy-rex: {line}");
         model.log(line);
     }
     let (mut data, mut scanner) = open_data(&mut control, config, model, &session_id, &block_id)?;
@@ -143,7 +143,7 @@ fn run_once(
         let mut model = model.lock().map_err(|error| error.to_string())?;
         model.typed_marker = true;
         model.log("delivered keyboard input to the focused terminal");
-        eprintln!("tono-omarchy: delivered keyboard input to the focused terminal");
+        eprintln!("omarchy-rex: delivered keyboard input to the focused terminal");
     }
     let mut since_theme = Instant::now();
     loop {
@@ -565,7 +565,7 @@ fn open_data(
         }
         prepare_feed(&mut model, block_id);
         model.log("restored the terminal from a fresh snapshot");
-        eprintln!("tono-omarchy: restored the terminal from a fresh snapshot");
+        eprintln!("omarchy-rex: restored the terminal from a fresh snapshot");
     }
     Ok((data, scanner))
 }
@@ -732,20 +732,20 @@ fn key_name(key: &KeyPress) -> String {
 
 pub fn state_dir() -> PathBuf {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(state).join("tono-omarchy");
+        return PathBuf::from(state).join("omarchy-rex");
     }
     std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/state/tono-omarchy"))
-        .unwrap_or_else(|| PathBuf::from("tono-omarchy"))
+        .map(|home| PathBuf::from(home).join(".local/state/omarchy-rex"))
+        .unwrap_or_else(|| PathBuf::from("omarchy-rex"))
 }
 
 pub fn config_dir() -> PathBuf {
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(config).join("tono-omarchy");
+        return PathBuf::from(config).join("omarchy-rex");
     }
     std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".config/tono-omarchy"))
-        .unwrap_or_else(|| PathBuf::from("tono-omarchy"))
+        .map(|home| PathBuf::from(home).join(".config/omarchy-rex"))
+        .unwrap_or_else(|| PathBuf::from("omarchy-rex"))
 }
 
 /// Resolve the server socket. `--server` wins, then `REX_SERVER`. There is no implicit
